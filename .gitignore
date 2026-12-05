@@ -1,0 +1,132 @@
+# ==============================================================================
+# ADV-VERIFY: Root .gitignore
+# Prevents non-project files, secrets, large models, and OS bloat from entering git.
+# ==============================================================================
+
+# --- Secrets and Environment Variables ---
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.cert
+auth.json
+token.json
+secrets/
+*secret*
+*credential*
+
+# --- Python & Virtual Environments ---
+venv/
+.venv/
+env/
+ENV/
+env.bak/
+venv.bak/
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+wheels/
+share/python-wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+MANIFEST
+
+# --- Jupyter Notebooks & Colab Artifacts ---
+.ipynb_checkpoints/
+*-checkpoint.ipynb
+.virtual_documents/
+
+# --- Machine Learning Weights, Checkpoints & Large Binaries (>100MB Git Limit) ---
+*.pt
+*.pth
+*.bin
+*.safetensors
+*.onnx
+*.tflite
+*.h5
+*.hdf5
+*.ckpt
+checkpoints/
+model_weights/
+lora_adapters/
+weights/
+runs/
+wandb/
+lightning_logs/
+tensorboard/
+.cache/
+hf_cache/
+huggingface/
+
+# --- Large Datasets & Intermediate Caches ---
+*.parquet
+*.arrow
+*.feather
+*.csv.gz
+*.jsonl.gz
+data/raw/
+data/cache/
+
+# --- AgentLaboratory Caches & Temporary Saves ---
+AgentLaboratory/state_saves/
+AgentLaboratory/research_dir/
+AgentLaboratory/MATH_research_dir/
+AgentLaboratory/adv_verify_outputs/
+AgentLaboratory/junk/
+AgentLaboratory/papers/
+AgentLaboratory/results/
+AgentLaboratory/Figure*.png
+AgentLaboratory/testrun.py
+
+# --- Operating System & Desktop Bloat ---
+Thumbs.db
+desktop.ini
+$RECYCLE.BIN/
+ehthumbs.db
+ehthumbs_vista.db
+.DS_Store
+.AppleDouble
+.LSOverride
+Icon?
+._*
+
+# --- IDE & Editor Specific ---
+.idea/
+*.sublime-project
+*.sublime-workspace
+.vscode/*
+!.vscode/settings.json
+!.vscode/tasks.json
+!.vscode/launch.json
+*.swp
+*.swo
+*~
+*.bak
+*.tmp
+*.log
+
+# --- Non-Runtime / Non-Defense-Day Files (Docs, Tests, Scratch, Agent Config) ---
+*.md
+tests/
+docs/
+archive/
+scratch/
+state_saves/
+.agent/
+.claude/
+.pytest_cache/
+AgentLaboratory/

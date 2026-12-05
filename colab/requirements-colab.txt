@@ -1,0 +1,26 @@
+# ==============================================================================
+# ADV-VERIFY: Dependencies for Google Colab GPU Environment
+# Install via: pip install -r colab/requirements-colab.txt
+# ==============================================================================
+
+# Core API and Networking
+openai>=1.50.0
+aiohttp>=3.9.0
+pydantic>=2.7.0
+rich>=13.7.0
+
+# Open-Weights LLM & Fine-Tuning (Colab GPU)
+torch>=2.2.0
+transformers>=4.40.0
+accelerate>=0.29.0
+peft>=0.10.0
+trl>=0.8.0
+bitsandbytes>=0.43.0
+datasets>=2.18.0
+
+# Deterministic Logic & Verification
+z3-solver>=4.13.0
+
+# Benchmarking & Testing
+pytest>=8.0.0
+pytest-asyncio>=0.23.0
