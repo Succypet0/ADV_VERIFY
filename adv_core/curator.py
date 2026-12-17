@@ -2,6 +2,8 @@
 
 import ast
 import json
+import re
+import warnings
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple, Type
 
@@ -155,6 +157,36 @@ def generate_all_mutants(
                 if len(results) >= max_per_code:
                     return results
     return results
+
+
+def adapt_kodcode_tests(tests_code: str) -> str:
+    """Convert pytest-style KodCode test blocks into standalone executable assertions."""
+    if not tests_code or "pytest." in tests_code or "@pytest." in tests_code:
+        return ""
+    cleaned_lines = [
+        line
+        for line in tests_code.splitlines()
+        if not re.match(r"^\s*(from\s+solution\s+import\b|import\s+pytest\b|from\s+pytest\s+import\b)", line)
+    ]
+    cleaned = "\n".join(cleaned_lines).strip()
+    if not cleaned:
+        return ""
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", SyntaxWarning)
+            tree = ast.parse(cleaned)
+    except SyntaxError:
+        return ""
+    test_calls = [
+        f"{node.name}()"
+        for node in tree.body
+        if isinstance(node, ast.FunctionDef)
+        and node.name.startswith("test_")
+        and not node.args.args
+    ]
+    if test_calls:
+        cleaned = f"{cleaned}\n\n" + "\n".join(test_calls)
+    return cleaned
 
 
 def verify_and_build_triple(
