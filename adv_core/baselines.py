@@ -150,7 +150,11 @@ async def run_adv_verify_eval(
     method_label: str = "adv_verify_prompted",
 ) -> EvalRecord:
     """Evaluate ADV-VERIFY orchestrator and score final solution against reference tests."""
-    cert = await orchestrator.verify(problem)
+    # Benchmark reference tests are an evaluation oracle only: hide them from the
+    # verification loop so ADV-VERIFY never receives ground-truth feedback that the
+    # baselines do not, then score the final solution against them below.
+    blind_problem = problem.model_copy(update={"reference_tests": None})
+    cert = await orchestrator.verify(blind_problem)
     ref_passed = cert.verified
     err = ""
     if problem.reference_tests:

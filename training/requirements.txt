@@ -1,0 +1,10 @@
+# ==============================================================================
+# ADV-VERIFY Training — Local Lightweight Dependencies (CPU / Dry-Run / Tests)
+# For full GPU QLoRA fine-tuning on Google Colab, also install:
+#   pip install -r ../colab/requirements-colab.txt
+# ==============================================================================
+pydantic>=2.7.0
+matplotlib>=3.8.0
+numpy>=1.26.0
+pytest>=8.0.0
+z3-solver>=4.13.0

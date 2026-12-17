@@ -81,16 +81,6 @@ huggingface/
 data/raw/
 data/cache/
 
-# --- AgentLaboratory Caches & Temporary Saves ---
-AgentLaboratory/state_saves/
-AgentLaboratory/research_dir/
-AgentLaboratory/MATH_research_dir/
-AgentLaboratory/adv_verify_outputs/
-AgentLaboratory/junk/
-AgentLaboratory/papers/
-AgentLaboratory/results/
-AgentLaboratory/Figure*.png
-AgentLaboratory/testrun.py
 
 # --- Operating System & Desktop Bloat ---
 Thumbs.db
@@ -130,3 +120,13 @@ state_saves/
 .claude/
 .pytest_cache/
 AgentLaboratory/
+
+# --- Thesis, Slides & Office Files (not needed to run the code) ---
+*.docx
+*.doc
+*.pptx
+*.ppt
+*.pdf
+*.xlsx
+~$*
+.~lock.*

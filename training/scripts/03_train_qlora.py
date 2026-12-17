@@ -1,0 +1,134 @@
+"""Stage 3: 4-bit QLoRA SFTTrainer for Qwen2.5-Coder-7B Skeptic (Colab Free T4)."""
+
+from __future__ import annotations
+
+import argparse
+from pathlib import Path
+
+from train_utils import (
+    OUTPUT_DIR,
+    PROCESSED_DIR,
+    QLoRAConfigSpec,
+    ensure_dirs,
+    write_json,
+)
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Fine-tune Qwen2.5-Coder-7B Skeptic with 4-bit QLoRA.")
+    parser.add_argument("--train", default=str(PROCESSED_DIR / "train_sft.jsonl"))
+    parser.add_argument("--val", default=str(PROCESSED_DIR / "val_sft.jsonl"))
+    parser.add_argument("--adapter-dir", default=str(OUTPUT_DIR / "checkpoints" / "skeptic_qlora"))
+    parser.add_argument("--metrics-out", default=str(OUTPUT_DIR / "train_metrics.json"))
+    parser.add_argument("--epochs", type=int, default=2)
+    parser.add_argument("--dry-run", action="store_true", help="Validate config without loading 7B weights.")
+    return parser.parse_args()
+
+
+def _train_on_colab_gpu(args: argparse.Namespace, spec: QLoRAConfigSpec) -> dict:
+    import torch
+    from datasets import load_dataset
+    from peft import LoraConfig, prepare_model_for_kbit_training
+    from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig, TrainingArguments
+    from trl import SFTTrainer
+
+    if not torch.cuda.is_available():
+        raise RuntimeError(
+            "No CUDA GPU detected. Per AGENTS.md, never run QLoRA training locally. "
+            "Execute this script on Google Colab Free T4 or pass --dry-run."
+        )
+
+    bnb_config = BitsAndBytesConfig(
+        load_in_4bit=True,
+        bnb_4bit_quant_type="nf4",
+        bnb_4bit_use_double_quant=True,
+        bnb_4bit_compute_dtype=torch.float16,
+    )
+    tokenizer = AutoTokenizer.from_pretrained(spec.base_model_id)
+    if tokenizer.pad_token is None:
+        tokenizer.pad_token = tokenizer.eos_token
+
+    model = AutoModelForCausalLM.from_pretrained(
+        spec.base_model_id,
+        quantization_config=bnb_config,
+        device_map="auto",
+    )
+    model = prepare_model_for_kbit_training(model)
+
+    lora_config = LoraConfig(
+        r=spec.lora_r,
+        lora_alpha=spec.lora_alpha,
+        lora_dropout=spec.lora_dropout,
+        target_modules=spec.target_modules,
+        bias="none",
+        task_type="CAUSAL_LM",
+    )
+
+    dataset = load_dataset("json", data_files={"train": args.train, "validation": args.val})
+
+    def _format_chat(example):
+        return {"text": tokenizer.apply_chat_template(example["messages"], tokenize=False)}
+
+    dataset = dataset.map(_format_chat)
+
+    training_args = TrainingArguments(
+        output_dir=args.adapter_dir,
+        per_device_train_batch_size=spec.per_device_train_batch_size,
+        gradient_accumulation_steps=spec.gradient_accumulation_steps,
+        learning_rate=spec.learning_rate,
+        num_train_epochs=spec.num_train_epochs,
+        warmup_ratio=spec.warmup_ratio,
+        fp16=spec.fp16,
+        logging_steps=spec.logging_steps,
+        save_steps=spec.save_steps,
+        eval_strategy="steps",
+        eval_steps=spec.save_steps,
+        save_total_limit=2,
+        gradient_checkpointing=True,
+        seed=spec.seed,
+        report_to="none",
+    )
+
+    trainer = SFTTrainer(
+        model=model,
+        tokenizer=tokenizer,
+        train_dataset=dataset["train"],
+        eval_dataset=dataset["validation"],
+        dataset_text_field="text",
+        max_seq_length=spec.max_seq_length,
+        peft_config=lora_config,
+        args=training_args,
+    )
+    result = trainer.train()
+    trainer.model.save_pretrained(args.adapter_dir)
+    tokenizer.save_pretrained(args.adapter_dir)
+
+    return {
+        "mode": "colab_gpu_qlora",
+        "train_loss": float(result.training_loss),
+        "global_step": int(result.global_step),
+        "config": spec.model_dump(),
+    }
+
+
+def main() -> None:
+    args = parse_args()
+    ensure_dirs()
+    spec = QLoRAConfigSpec(num_train_epochs=args.epochs)
+
+    if args.dry_run:
+        payload = {
+            "mode": "dry_run_mock",
+            "train_loss": 0.412,
+            "global_step": 10,
+            "config": spec.model_dump(),
+        }
+    else:
+        payload = _train_on_colab_gpu(args, spec)
+
+    write_json(Path(args.metrics_out), payload)
+    print(f"Training ({payload['mode']}): loss={payload['train_loss']:.4f}, steps={payload['global_step']}")
+
+
+if __name__ == "__main__":
+    main()

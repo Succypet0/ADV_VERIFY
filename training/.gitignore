@@ -1,0 +1,28 @@
+# ADV-VERIFY Training Workspace — Git Ignore Rules
+
+# Raw & processed datasets (never commit full falsification-10k JSONL; sample fixture is allowed)
+data/raw/*.jsonl
+data/raw/*.csv
+data/raw/*.parquet
+data/processed/
+
+# Model weights, LoRA adapters & Hugging Face cache
+outputs/checkpoints/
+*.safetensors
+*.bin
+*.pt
+*.pth
+*.onnx
+*.gguf
+
+# Generated training logs & PDFs (keep outputs/*.json receipts and outputs/training_report.md)
+outputs/*.pdf
+outputs/logs/
+wandb/
+
+# Python & Jupyter artifacts
+__pycache__/
+*.py[cod]
+.ipynb_checkpoints/
+.pytest_cache/
+.env

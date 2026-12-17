@@ -3,11 +3,48 @@
 import ast
 import json
 from pathlib import Path
-from typing import List, Optional
+from typing import Dict, List, Optional, Tuple, Type
 
 from pydantic import BaseModel
 
 from adv_core.sandbox import SandboxRunner
+
+
+ALL_MUTATION_KINDS: Tuple[str, ...] = (
+    "lt_to_lte",
+    "gt_to_gte",
+    "eq_to_neq",
+    "lte_to_lt",
+    "gte_to_gt",
+    "neq_to_eq",
+    "add_to_sub",
+    "sub_to_add",
+    "mul_to_floordiv",
+    "and_to_or",
+    "or_to_and",
+    "negate_if_condition",
+    "off_by_one_const",
+)
+
+_CMP_MAP: Dict[str, Tuple[Type[ast.cmpop], Type[ast.cmpop]]] = {
+    "lt_to_lte": (ast.Lt, ast.LtE),
+    "gt_to_gte": (ast.Gt, ast.GtE),
+    "eq_to_neq": (ast.Eq, ast.NotEq),
+    "lte_to_lt": (ast.LtE, ast.Lt),
+    "gte_to_gt": (ast.GtE, ast.Gt),
+    "neq_to_eq": (ast.NotEq, ast.Eq),
+}
+
+_BINOP_MAP: Dict[str, Tuple[Type[ast.operator], Type[ast.operator]]] = {
+    "add_to_sub": (ast.Add, ast.Sub),
+    "sub_to_add": (ast.Sub, ast.Add),
+    "mul_to_floordiv": (ast.Mult, ast.FloorDiv),
+}
+
+_BOOLOP_MAP: Dict[str, Tuple[Type[ast.boolop], Type[ast.boolop]]] = {
+    "and_to_or": (ast.And, ast.Or),
+    "or_to_and": (ast.Or, ast.And),
+}
 
 
 class FalsificationTriple(BaseModel):
@@ -22,53 +59,102 @@ class FalsificationTriple(BaseModel):
 
 
 class _BoundaryMutator(ast.NodeTransformer):
-    """Deterministic AST mutator that introduces realistic off-by-one / sign bugs."""
+    """Deterministic AST mutator supporting multi-site occurrence-indexed faults."""
 
-    def __init__(self, target_kind: str) -> None:
+    def __init__(self, target_kind: str, target_index: int = 0) -> None:
         self.target_kind = target_kind
+        self.target_index = target_index
+        self.seen = 0
         self.mutated = False
+
+    def _should_mutate(self) -> bool:
+        if self.mutated:
+            return False
+        if self.seen == self.target_index:
+            self.mutated = True
+            return True
+        self.seen += 1
+        return False
 
     def visit_Compare(self, node: ast.Compare) -> ast.AST:
         self.generic_visit(node)
-        if self.mutated or not node.ops:
+        if not node.ops or self.target_kind not in _CMP_MAP:
             return node
-        op = node.ops[0]
-        if self.target_kind == "lt_to_lte" and isinstance(op, ast.Lt):
-            node.ops[0] = ast.LtE()
-            self.mutated = True
-        elif self.target_kind == "gt_to_gte" and isinstance(op, ast.Gt):
-            node.ops[0] = ast.GtE()
-            self.mutated = True
-        elif self.target_kind == "eq_to_neq" and isinstance(op, ast.Eq):
-            node.ops[0] = ast.NotEq()
-            self.mutated = True
+        src_op, dst_op = _CMP_MAP[self.target_kind]
+        if isinstance(node.ops[0], src_op) and self._should_mutate():
+            node.ops[0] = dst_op()
         return node
 
     def visit_BinOp(self, node: ast.BinOp) -> ast.AST:
         self.generic_visit(node)
-        if self.mutated:
+        if self.target_kind not in _BINOP_MAP:
             return node
-        if self.target_kind == "add_to_sub" and isinstance(node.op, ast.Add):
-            node.op = ast.Sub()
-            self.mutated = True
-        elif self.target_kind == "sub_to_add" and isinstance(node.op, ast.Sub):
-            node.op = ast.Add()
-            self.mutated = True
+        src_op, dst_op = _BINOP_MAP[self.target_kind]
+        if isinstance(node.op, src_op) and self._should_mutate():
+            node.op = dst_op()
+        return node
+
+    def visit_BoolOp(self, node: ast.BoolOp) -> ast.AST:
+        self.generic_visit(node)
+        if self.target_kind not in _BOOLOP_MAP:
+            return node
+        src_op, dst_op = _BOOLOP_MAP[self.target_kind]
+        if isinstance(node.op, src_op) and self._should_mutate():
+            node.op = dst_op()
+        return node
+
+    def visit_If(self, node: ast.If) -> ast.AST:
+        self.generic_visit(node)
+        if self.target_kind == "negate_if_condition" and self._should_mutate():
+            node.test = ast.UnaryOp(op=ast.Not(), operand=node.test)
+        return node
+
+    def visit_Constant(self, node: ast.Constant) -> ast.AST:
+        if (
+            self.target_kind == "off_by_one_const"
+            and type(node.value) is int
+            and node.value in (0, 1)
+            and self._should_mutate()
+        ):
+            node.value = 1 - node.value
         return node
 
 
-def mutate_python_code(code: str, mutation_kind: str) -> Optional[str]:
-    """Apply a single deterministic AST mutation; returns None if pattern not found."""
+def mutate_python_code(code: str, mutation_kind: str, target_index: int = 0) -> Optional[str]:
+    """Apply a single deterministic AST mutation at occurrence `target_index`; returns None if not found."""
     try:
         tree = ast.parse(code)
     except SyntaxError:
         return None
-    mutator = _BoundaryMutator(mutation_kind)
+    mutator = _BoundaryMutator(mutation_kind, target_index=target_index)
     new_tree = mutator.visit(tree)
     if not mutator.mutated:
         return None
     ast.fix_missing_locations(new_tree)
     return ast.unparse(new_tree)
+
+
+def generate_all_mutants(
+    code: str,
+    max_per_code: int = 15,
+    max_sites_per_kind: int = 3,
+) -> List[Tuple[str, str]]:
+    """Generate up to `max_per_code` unique (mutation_kind, mutated_code) pairs."""
+    seen_code = {code.strip()}
+    results: List[Tuple[str, str]] = []
+    for kind in ALL_MUTATION_KINDS:
+        for idx in range(max_sites_per_kind):
+            mutated = mutate_python_code(code, kind, target_index=idx)
+            if mutated is None:
+                break
+            norm = mutated.strip()
+            if norm not in seen_code:
+                seen_code.add(norm)
+                label = kind if idx == 0 else f"{kind}@{idx}"
+                results.append((label, mutated))
+                if len(results) >= max_per_code:
+                    return results
+    return results
 
 
 def verify_and_build_triple(
