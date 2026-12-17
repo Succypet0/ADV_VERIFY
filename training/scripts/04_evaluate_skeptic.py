@@ -27,6 +27,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--baseline-metrics", default=str(OUTPUT_DIR / "baseline_metrics.json"))
     parser.add_argument("--out", default=str(OUTPUT_DIR / "skeptic_eval_results.json"))
     parser.add_argument("--model-id", default=BASE_MODEL_ID)
+    parser.add_argument("--max-samples", type=int, default=0, help="Cap eval rows on GPU (0 = all).")
     parser.add_argument("--dry-run", action="store_true", help="Run SandboxRunner on sample predictions.")
     return parser.parse_args()
 
@@ -53,13 +54,19 @@ def _generate_with_adapter(rows: List[Dict[str, Any]], model_id: str, adapter_di
     model = PeftModel.from_pretrained(base_model, adapter_dir)
     model.eval()
 
+    try:
+        from tqdm.auto import tqdm
+        iterator = tqdm(rows, desc="Fine-tuned Skeptic eval")
+    except ImportError:
+        iterator = rows
+
     preds: List[str] = []
-    for row in rows:
+    for row in iterator:
         prompt_msgs = [m for m in row["messages"] if m["role"] != "assistant"]
         text = tokenizer.apply_chat_template(prompt_msgs, tokenize=False, add_generation_prompt=True)
         inputs = tokenizer(text, return_tensors="pt").to(model.device)
         with torch.no_grad():
-            out = model.generate(**inputs, max_new_tokens=128, do_sample=False)
+            out = model.generate(**inputs, max_new_tokens=192, do_sample=False)
         gen = tokenizer.decode(out[0][inputs["input_ids"].shape[1]:], skip_special_tokens=True).strip()
         preds.append(gen)
     return preds
@@ -70,6 +77,8 @@ def main() -> None:
     ensure_dirs()
 
     val_rows = load_jsonl(Path(args.val))
+    if args.max_samples and args.max_samples > 0:
+        val_rows = val_rows[: args.max_samples]
     if args.dry_run:
         preds = [r["minimal_counter_example"] for r in val_rows]
         mode = "dry_run_mock"

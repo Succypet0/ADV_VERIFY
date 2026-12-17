@@ -35,7 +35,9 @@ def parse_args() -> argparse.Namespace:
 
 
 def _train_on_colab_gpu(args: argparse.Namespace, spec: QLoRAConfigSpec) -> dict:
+    import inspect
     import torch
+    import trl
     from datasets import load_dataset
     from peft import LoraConfig, prepare_model_for_kbit_training
     from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig, TrainingArguments
@@ -80,34 +82,57 @@ def _train_on_colab_gpu(args: argparse.Namespace, spec: QLoRAConfigSpec) -> dict
 
     dataset = dataset.map(_format_chat)
 
-    training_args = TrainingArguments(
-        output_dir=args.adapter_dir,
-        per_device_train_batch_size=spec.per_device_train_batch_size,
-        gradient_accumulation_steps=spec.gradient_accumulation_steps,
-        learning_rate=spec.learning_rate,
-        num_train_epochs=spec.num_train_epochs,
-        warmup_ratio=spec.warmup_ratio,
-        fp16=spec.fp16,
-        logging_steps=spec.logging_steps,
-        save_steps=spec.save_steps,
-        eval_strategy="steps",
-        eval_steps=spec.save_steps,
-        save_total_limit=2,
-        gradient_checkpointing=True,
-        seed=spec.seed,
-        report_to="none",
-    )
+    ArgsCls = getattr(trl, "SFTConfig", TrainingArguments)
+    args_params = inspect.signature(ArgsCls.__init__).parameters
+    trainer_params = inspect.signature(SFTTrainer.__init__).parameters
 
-    trainer = SFTTrainer(
-        model=model,
-        tokenizer=tokenizer,
-        train_dataset=dataset["train"],
-        eval_dataset=dataset["validation"],
-        dataset_text_field="text",
-        max_seq_length=spec.max_seq_length,
-        peft_config=lora_config,
-        args=training_args,
-    )
+    args_kwargs = {
+        "output_dir": args.adapter_dir,
+        "per_device_train_batch_size": spec.per_device_train_batch_size,
+        "gradient_accumulation_steps": spec.gradient_accumulation_steps,
+        "learning_rate": spec.learning_rate,
+        "num_train_epochs": spec.num_train_epochs,
+        "warmup_ratio": spec.warmup_ratio,
+        "fp16": spec.fp16,
+        "logging_steps": spec.logging_steps,
+        "save_steps": spec.save_steps,
+        "eval_steps": spec.save_steps,
+        "save_total_limit": 2,
+        "gradient_checkpointing": True,
+        "seed": spec.seed,
+        "report_to": "none",
+    }
+    if "eval_strategy" in args_params:
+        args_kwargs["eval_strategy"] = "steps"
+    elif "evaluation_strategy" in args_params:
+        args_kwargs["evaluation_strategy"] = "steps"
+
+    if "dataset_text_field" in args_params:
+        args_kwargs["dataset_text_field"] = "text"
+    if "max_seq_length" in args_params:
+        args_kwargs["max_seq_length"] = spec.max_seq_length
+    elif "max_length" in args_params:
+        args_kwargs["max_length"] = spec.max_seq_length
+
+    training_args = ArgsCls(**args_kwargs)
+
+    trainer_kwargs = {
+        "model": model,
+        "train_dataset": dataset["train"],
+        "eval_dataset": dataset["validation"],
+        "peft_config": lora_config,
+        "args": training_args,
+    }
+    if "processing_class" in trainer_params:
+        trainer_kwargs["processing_class"] = tokenizer
+    elif "tokenizer" in trainer_params:
+        trainer_kwargs["tokenizer"] = tokenizer
+    if "dataset_text_field" in trainer_params and "dataset_text_field" not in args_kwargs:
+        trainer_kwargs["dataset_text_field"] = "text"
+    if "max_seq_length" in trainer_params and "max_seq_length" not in args_kwargs and "max_length" not in args_kwargs:
+        trainer_kwargs["max_seq_length"] = spec.max_seq_length
+
+    trainer = SFTTrainer(**trainer_kwargs)
     result = trainer.train()
     trainer.model.save_pretrained(args.adapter_dir)
     tokenizer.save_pretrained(args.adapter_dir)

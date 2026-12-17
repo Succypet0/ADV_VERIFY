@@ -67,39 +67,65 @@ def _dafny_bool_to_z3(expr: str) -> Optional[str]:
 
 def parse_dafny_method(source: str) -> Optional[DafnyMethodSpec]:
     """Extract a clean quantifier-free Dafny method and its requires/ensures clauses."""
-    if any(tok in source for tok in _UNSUPPORTED_TOKENS):
-        return None
-    m = _METHOD_RE.search(source)
-    if not m:
-        return None
-    params = _parse_typed_vars(m.group("params"))
-    rets = _parse_typed_vars(m.group("rets"))
-    if params is None or not rets or len(rets) != 1:
-        return None
+    for m in _METHOD_RE.finditer(source):
+        params = _parse_typed_vars(m.group("params"))
+        rets = _parse_typed_vars(m.group("rets"))
+        if params is None or not rets or len(rets) != 1:
+            continue
 
-    header_tail = source[m.end():]
-    body_start = header_tail.find("{")
-    spec_block = header_tail[:body_start] if body_start != -1 else header_tail
-    requires = [line.strip()[len("requires"):].strip() for line in spec_block.splitlines() if line.strip().startswith("requires ")]
-    ensures = [line.strip()[len("ensures"):].strip() for line in spec_block.splitlines() if line.strip().startswith("ensures ")]
-    if not ensures:
-        return None
+        header_tail = source[m.end():]
+        body_start = header_tail.find("{")
+        if body_start == -1:
+            continue
+        spec_block = header_tail[:body_start]
+        if any(tok in spec_block for tok in _UNSUPPORTED_TOKENS):
+            continue
+        requires = [
+            line.strip()[len("requires"):].strip()
+            for line in spec_block.splitlines()
+            if line.strip().startswith("requires ")
+        ]
+        ensures = [
+            line.strip()[len("ensures"):].strip()
+            for line in spec_block.splitlines()
+            if line.strip().startswith("ensures ")
+        ]
+        if not ensures:
+            continue
 
-    return_expr = None
-    if body_start != -1:
-        body = header_tail[body_start + 1 :]
-        ret_m = re.search(r"return\s+([^;]+);", body)
-        if ret_m:
-            return_expr = ret_m.group(1).strip()
+        # Extract balanced method body
+        depth = 0
+        body_end = len(header_tail)
+        for idx in range(body_start, len(header_tail)):
+            ch = header_tail[idx]
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    body_end = idx
+                    break
+        body = header_tail[body_start + 1 : body_end]
+        if any(tok in body for tok in _UNSUPPORTED_TOKENS):
+            continue
 
-    return DafnyMethodSpec(
-        name=m.group("name"),
-        params=params,
-        returns=rets,
-        requires=requires,
-        ensures=ensures,
-        return_expr=return_expr,
-    )
+        ret_name = rets[0][0]
+        ret_m = re.search(r"\breturn\s+([^;]+);", body) or re.search(
+            rf"\b{re.escape(ret_name)}\s*:=\s*([^;]+);", body
+        )
+        return_expr = ret_m.group(1).strip() if ret_m else None
+        if not return_expr:
+            continue
+
+        return DafnyMethodSpec(
+            name=m.group("name"),
+            params=params,
+            returns=rets,
+            requires=requires,
+            ensures=ensures,
+            return_expr=return_expr,
+        )
+    return None
 
 
 def build_z3_contract_counterexample(spec: DafnyMethodSpec, flawed_ret_expr: str) -> Optional[str]:

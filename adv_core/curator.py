@@ -183,10 +183,60 @@ def adapt_kodcode_tests(tests_code: str) -> str:
         if isinstance(node, ast.FunctionDef)
         and node.name.startswith("test_")
         and not node.args.args
+        and not node.decorator_list
     ]
+    has_top_assert = any(isinstance(node, ast.Assert) for node in tree.body)
+    if not test_calls and not has_top_assert:
+        return ""
     if test_calls:
         cleaned = f"{cleaned}\n\n" + "\n".join(test_calls)
     return cleaned
+
+
+def extract_minimal_counter_example(flawed_solution: str, tests_code: str, stderr_hint: str = "") -> str:
+    """Extract a single minimal failing assertion or test block from a multi-test suite."""
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", SyntaxWarning)
+            tree = ast.parse(tests_code)
+    except SyntaxError:
+        return tests_code
+
+    preamble_nodes = [
+        n for n in tree.body if isinstance(n, (ast.Import, ast.ImportFrom, ast.Assign, ast.AnnAssign))
+    ]
+    preamble = "\n".join(ast.unparse(n) for n in preamble_nodes).strip()
+
+    def _with_preamble(body_str: str) -> str:
+        return f"{preamble}\n{body_str}".strip() if preamble else body_str.strip()
+
+    candidates: List[Tuple[str, str]] = []
+    for node in tree.body:
+        if isinstance(node, ast.Assert):
+            s = ast.unparse(node)
+            candidates.append((s, _with_preamble(s)))
+        elif isinstance(node, ast.FunctionDef) and node.name.startswith("test_") and not node.args.args:
+            if all(isinstance(st, ast.Assert) for st in node.body):
+                for st in node.body:
+                    s = ast.unparse(st)
+                    candidates.append((node.name, _with_preamble(s)))
+            else:
+                body_src = "\n".join(ast.unparse(st) for st in node.body)
+                candidates.append((node.name, _with_preamble(body_src)))
+
+    if not candidates:
+        return tests_code
+
+    # Prioritize candidates mentioned in the traceback hint so we usually find it on the first check
+    prioritized = sorted(
+        candidates,
+        key=lambda item: (0 if (item[0] and item[0] in stderr_hint) else 1),
+    )
+    for _, snippet in prioritized[:5]:
+        res = SandboxRunner.execute(flawed_solution, snippet, timeout_seconds=0.75)
+        if not res.passed and res.error_type not in ("SyntaxError", "SecurityViolation", "TimeoutError"):
+            return snippet
+    return tests_code
 
 
 def verify_and_build_triple(
@@ -195,30 +245,50 @@ def verify_and_build_triple(
     flawed_solution: str,
     candidate_counter_example: str,
     mutation_type: str = "synthetic",
+    timeout_seconds: float = 0.75,
+    minimize: bool = True,
 ) -> Optional[FalsificationTriple]:
     """Keep a triple ONLY if SandboxRunner proves the counter-example falsifies the flawed code."""
-    res = SandboxRunner.execute(flawed_solution, candidate_counter_example, timeout_seconds=2.0)
-    if res.passed or res.error_type in ("SyntaxError", "SecurityViolation"):
+    res = SandboxRunner.execute(flawed_solution, candidate_counter_example, timeout_seconds=timeout_seconds)
+    if res.passed or res.error_type in ("SyntaxError", "SecurityViolation", "TimeoutError"):
         return None
+    minimal_ce = (
+        extract_minimal_counter_example(flawed_solution, candidate_counter_example, res.stderr)
+        if minimize
+        else candidate_counter_example
+    )
     return FalsificationTriple(
         triple_id=triple_id,
         problem=problem,
         flawed_solution=flawed_solution,
-        minimal_counter_example=candidate_counter_example,
+        minimal_counter_example=minimal_ce,
         mutation_type=mutation_type,
         failure_trace=res.stderr.strip()[:500],
     )
 
 
+def _infer_base_task_id(triple_id: str) -> str:
+    match = re.match(r"^([a-zA-Z]+_\d+)", triple_id)
+    if match:
+        return match.group(1)
+    return triple_id.rsplit("_", 1)[0] if "_" in triple_id else triple_id
+
+
 def format_for_sft_chat(triple: FalsificationTriple) -> dict:
-    """Format a verified triple as an instruction-tuning chat sample for QLoRA SFTTrainer."""
+    """Format a verified triple as a full SFTRecord-compatible JSON object for Stage 1 & QLoRA."""
     return {
+        "triple_id": triple.triple_id,
+        "base_task_id": _infer_base_task_id(triple.triple_id),
+        "mutation_type": triple.mutation_type,
+        "problem": triple.problem,
+        "flawed_solution": triple.flawed_solution,
+        "minimal_counter_example": triple.minimal_counter_example,
         "messages": [
             {
                 "role": "system",
                 "content": (
-                    "You are an Adversarial Skeptic. Given a problem and a candidate Python solution, "
-                    "output minimal executable Python `assert` code that falsifies the candidate."
+                    "You are an adversarial code skeptic. Given a problem and candidate Python solution, "
+                    "output ONLY a minimal executable Python assert statement that falsifies the code."
                 ),
             },
             {
@@ -227,9 +297,9 @@ def format_for_sft_chat(triple: FalsificationTriple) -> dict:
             },
             {
                 "role": "assistant",
-                "content": f"```python\n{triple.minimal_counter_example}\n```",
+                "content": triple.minimal_counter_example,
             },
-        ]
+        ],
     }
 
 

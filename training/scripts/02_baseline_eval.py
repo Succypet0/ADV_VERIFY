@@ -16,7 +16,7 @@ from train_utils import (
     write_json,
 )
 
-from adv_core.sandbox import SandboxRunner
+from adv_core.sandbox import SandboxRunner, extract_python_code
 
 
 def parse_args() -> argparse.Namespace:
@@ -24,6 +24,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--val", default=str(PROCESSED_DIR / "val_sft.jsonl"))
     parser.add_argument("--out", default=str(OUTPUT_DIR / "baseline_metrics.json"))
     parser.add_argument("--model-id", default=BASE_MODEL_ID)
+    parser.add_argument("--max-samples", type=int, default=0, help="Cap eval rows on GPU (0 = all).")
     parser.add_argument("--dry-run", action="store_true", help="Mock model inference locally (CPU-safe).")
     return parser.parse_args()
 
@@ -42,13 +43,16 @@ def evaluate_predictions(rows: List[Dict[str, Any]], preds: List[str]) -> Dict[s
     harness_errors = 0
 
     for row, pred in zip(rows, preds):
+        clean_pred = extract_python_code(pred)
+        if not clean_pred:
+            continue
         try:
-            ast.parse(pred)
+            ast.parse(clean_pred)
             syntax_valid += 1
         except SyntaxError:
             continue
 
-        res = SandboxRunner.execute(row["flawed_solution"], test_code=pred, timeout_seconds=2.0)
+        res = SandboxRunner.execute(row["flawed_solution"], test_code=clean_pred, timeout_seconds=2.0)
         if not res.passed:
             if res.error_type in ("TypeError", "NameError", "SyntaxError"):
                 harness_errors += 1
@@ -82,13 +86,19 @@ def _generate_with_gpu(rows: List[Dict[str, Any]], model_id: str) -> List[str]:
     tokenizer = AutoTokenizer.from_pretrained(model_id)
     model = AutoModelForCausalLM.from_pretrained(model_id, quantization_config=bnb, device_map="auto")
 
+    try:
+        from tqdm.auto import tqdm
+        iterator = tqdm(rows, desc="Zero-shot Skeptic eval")
+    except ImportError:
+        iterator = rows
+
     preds: List[str] = []
-    for row in rows:
+    for row in iterator:
         prompt_msgs = [m for m in row["messages"] if m["role"] != "assistant"]
         text = tokenizer.apply_chat_template(prompt_msgs, tokenize=False, add_generation_prompt=True)
         inputs = tokenizer(text, return_tensors="pt").to(model.device)
         with torch.no_grad():
-            out = model.generate(**inputs, max_new_tokens=128, do_sample=False)
+            out = model.generate(**inputs, max_new_tokens=192, do_sample=False)
         gen = tokenizer.decode(out[0][inputs["input_ids"].shape[1]:], skip_special_tokens=True).strip()
         preds.append(gen)
     return preds
@@ -99,6 +109,8 @@ def main() -> None:
     ensure_dirs()
 
     val_rows = load_jsonl(Path(args.val))
+    if args.max_samples and args.max_samples > 0:
+        val_rows = val_rows[: args.max_samples]
     if args.dry_run:
         preds = [_mock_zero_shot_prediction(r, i) for i, r in enumerate(val_rows)]
         mode = "dry_run_mock"
