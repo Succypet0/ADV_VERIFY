@@ -10,6 +10,7 @@ from train_utils import (
     PROCESSED_DIR,
     QLoRAConfigSpec,
     ensure_dirs,
+    read_json,
     write_json,
 )
 
@@ -20,7 +21,15 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--val", default=str(PROCESSED_DIR / "val_sft.jsonl"))
     parser.add_argument("--adapter-dir", default=str(OUTPUT_DIR / "checkpoints" / "skeptic_qlora"))
     parser.add_argument("--metrics-out", default=str(OUTPUT_DIR / "train_metrics.json"))
-    parser.add_argument("--epochs", type=int, default=2)
+    parser.add_argument("--config", default="", help="Optional JSON file matching QLoRAConfigSpec.")
+    parser.add_argument("--base-model", default=None, help="Override base_model_id.")
+    parser.add_argument("--lora-r", type=int, default=None, help="Override LoRA rank r.")
+    parser.add_argument("--lora-alpha", type=int, default=None, help="Override LoRA alpha.")
+    parser.add_argument("--lr", type=float, default=None, help="Override learning_rate.")
+    parser.add_argument("--max-seq-length", type=int, default=None, help="Override max_seq_length.")
+    parser.add_argument("--batch-size", type=int, default=None, help="Override per_device_train_batch_size.")
+    parser.add_argument("--grad-accum", type=int, default=None, help="Override gradient_accumulation_steps.")
+    parser.add_argument("--epochs", type=int, default=None, help="Override num_train_epochs (default 2).")
     parser.add_argument("--dry-run", action="store_true", help="Validate config without loading 7B weights.")
     return parser.parse_args()
 
@@ -111,10 +120,28 @@ def _train_on_colab_gpu(args: argparse.Namespace, spec: QLoRAConfigSpec) -> dict
     }
 
 
+def _build_spec(args: argparse.Namespace) -> QLoRAConfigSpec:
+    data = read_json(Path(args.config)) if args.config else {}
+    overrides = {
+        "base_model_id": args.base_model,
+        "lora_r": args.lora_r,
+        "lora_alpha": args.lora_alpha,
+        "learning_rate": args.lr,
+        "max_seq_length": args.max_seq_length,
+        "per_device_train_batch_size": args.batch_size,
+        "gradient_accumulation_steps": args.grad_accum,
+        "num_train_epochs": args.epochs,
+    }
+    for key, val in overrides.items():
+        if val is not None:
+            data[key] = val
+    return QLoRAConfigSpec(**data)
+
+
 def main() -> None:
     args = parse_args()
     ensure_dirs()
-    spec = QLoRAConfigSpec(num_train_epochs=args.epochs)
+    spec = _build_spec(args)
 
     if args.dry_run:
         payload = {
