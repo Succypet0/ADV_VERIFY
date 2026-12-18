@@ -103,9 +103,19 @@ def main() -> None:
     args = parse_args()
     ensure_dirs()
 
+    baseline = read_json(Path(args.baseline_metrics)) if Path(args.baseline_metrics).exists() else {}
     val_rows = load_jsonl(Path(args.val))
-    if args.max_samples and args.max_samples > 0:
-        val_rows = val_rows[: args.max_samples]
+    effective_cap = args.max_samples
+    if (
+        effective_cap == 0
+        and not args.dry_run
+        and baseline.get("mode") == "colab_gpu_zero_shot"
+        and int(baseline.get("total_eval", 0)) > 0
+    ):
+        effective_cap = int(baseline["total_eval"])
+        print(f"Aligning eval slice with baseline total_eval={effective_cap} rows.")
+    if effective_cap and effective_cap > 0:
+        val_rows = val_rows[:effective_cap]
     if args.dry_run:
         preds = [r["minimal_counter_example"] for r in val_rows]
         mode = "dry_run_mock"
@@ -121,7 +131,6 @@ def main() -> None:
     ft_metrics = baseline_mod.evaluate_predictions(val_rows, preds)
     ft_metrics["mode"] = mode
 
-    baseline = read_json(Path(args.baseline_metrics)) if Path(args.baseline_metrics).exists() else {}
     base_fr = float(baseline.get("falsification_rate", 0.0))
     ft_fr = float(ft_metrics["falsification_rate"])
 

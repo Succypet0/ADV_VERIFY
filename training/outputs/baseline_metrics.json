@@ -1,8 +1,8 @@
 {
-  "total_eval": 2026,
-  "syntax_valid_rate": 1.0,
-  "falsification_rate": 0.501,
+  "falsification_rate": 0.5467,
   "harness_error_rate": 0.0,
-  "mode": "dry_run_mock",
-  "model_id": "Qwen/Qwen2.5-Coder-7B-Instruct"
+  "mode": "colab_gpu_zero_shot",
+  "model_id": "Qwen/Qwen2.5-Coder-7B-Instruct",
+  "syntax_valid_rate": 1.0,
+  "total_eval": 300
 }
