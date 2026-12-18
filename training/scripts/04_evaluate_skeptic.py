@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 from importlib import import_module
 from pathlib import Path
 from typing import Any, Dict, List
@@ -15,9 +16,12 @@ from train_utils import (
     load_jsonl,
     read_json,
     write_json,
+    write_jsonl,
 )
 
 baseline_mod = import_module("02_baseline_eval")
+
+DEFAULT_BASELINE_PREDS = OUTPUT_DIR / "baseline_predictions.jsonl"
 
 
 def parse_args() -> argparse.Namespace:
@@ -25,12 +29,156 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--val", default=str(PROCESSED_DIR / "val_sft.jsonl"))
     parser.add_argument("--adapter-dir", default=str(OUTPUT_DIR / "checkpoints" / "skeptic_qlora"))
     parser.add_argument("--baseline-metrics", default=str(OUTPUT_DIR / "baseline_metrics.json"))
+    parser.add_argument(
+        "--baseline-predictions",
+        default="",
+        help="Optional path to baseline_predictions.jsonl to lock onto the exact 300 baseline triple_ids.",
+    )
     parser.add_argument("--out", default=str(OUTPUT_DIR / "skeptic_eval_results.json"))
+    parser.add_argument(
+        "--predictions-out",
+        default=str(OUTPUT_DIR / "finetuned_predictions.jsonl"),
+        help="Path to save per-row fine-tuned predictions and sandbox outcomes.",
+    )
+    parser.add_argument(
+        "--resume-from",
+        default="",
+        help="Optional path to existing finetuned_predictions.jsonl to reuse by triple_id without duplication.",
+    )
     parser.add_argument("--model-id", default=BASE_MODEL_ID)
-    parser.add_argument("--max-samples", type=int, default=0, help="Cap eval rows on GPU (0 = all).")
+    parser.add_argument("--max-samples", type=int, default=0, help="Cap eval rows on GPU (0 = align with baseline).")
     parser.add_argument("--batch-size", type=int, default=8, help="GPU decoding batch size.")
     parser.add_argument("--dry-run", action="store_true", help="Run SandboxRunner on sample predictions.")
     return parser.parse_args()
+
+
+def _load_resume_cache(
+    resume_path: Path,
+    valid_ids: set[str],
+) -> Dict[str, Dict[str, Any]]:
+    cached: Dict[str, Dict[str, Any]] = {}
+    if not resume_path.exists():
+        return cached
+    for rec in load_jsonl(resume_path):
+        tid = rec.get("triple_id", "")
+        if tid and tid in valid_ids:
+            cached[tid] = rec
+    return cached
+
+
+def align_val_rows_to_baseline(
+    val_rows: List[Dict[str, Any]],
+    baseline_metrics: Dict[str, Any],
+    baseline_preds_path: Path | None,
+    explicit_baseline_preds: bool,
+    max_samples: int,
+    dry_run: bool,
+) -> tuple[List[Dict[str, Any]], List[Dict[str, Any]], bool]:
+    """Align evaluation rows 1-to-1 with baseline_predictions.jsonl triple_ids when available."""
+    base_records: List[Dict[str, Any]] = []
+    aligned_by_id = False
+
+    if baseline_preds_path and baseline_preds_path.exists():
+        candidate_base = load_jsonl(baseline_preds_path)
+        base_ids = [r.get("triple_id", "") for r in candidate_base if r.get("triple_id", "")]
+        val_by_id = {r.get("triple_id", ""): r for r in val_rows if r.get("triple_id", "")}
+        missing = [tid for tid in base_ids if tid not in val_by_id]
+
+        if base_ids and not missing:
+            val_rows = [val_by_id[tid] for tid in base_ids]
+            assert [r["triple_id"] for r in val_rows] == base_ids, "Baseline triple_id ordering mismatch!"
+            base_records = candidate_base
+            aligned_by_id = True
+            print(f"Locked evaluation onto exact {len(val_rows)}/{len(base_ids)} baseline triple_ids.")
+        elif explicit_baseline_preds or not dry_run:
+            raise ValueError(
+                f"Baseline predictions file {baseline_preds_path} contains {len(missing)} triple_id(s) "
+                f"not found in {len(val_rows)} val_sft rows (first missing: {missing[:3]})."
+            )
+
+    if max_samples and max_samples > 0:
+        val_rows = val_rows[:max_samples]
+        if aligned_by_id:
+            keep_ids = {r.get("triple_id", "") for r in val_rows}
+            base_records = [r for r in base_records if r.get("triple_id", "") in keep_ids]
+    elif (
+        not aligned_by_id
+        and not dry_run
+        and baseline_metrics.get("mode") == "colab_gpu_zero_shot"
+        and int(baseline_metrics.get("total_eval", 0)) > 0
+    ):
+        effective_cap = int(baseline_metrics["total_eval"])
+        print(f"Aligning eval slice count with baseline total_eval={effective_cap} rows.")
+        val_rows = val_rows[:effective_cap]
+
+    return val_rows, base_records, aligned_by_id
+
+
+def compute_head_to_head(
+    base_records: List[Dict[str, Any]],
+    ft_records: List[Dict[str, Any]],
+) -> Dict[str, Any]:
+    """Compare baseline vs. fine-tuned outcomes row-by-row on shared triple_ids."""
+    base_by_id = {r["triple_id"]: r for r in base_records if r.get("triple_id")}
+    newly_caught_ids: List[str] = []
+    regression_ids: List[str] = []
+    retained = 0
+    still_missed = 0
+
+    op_tot: Counter[str] = Counter()
+    op_base: Counter[str] = Counter()
+    op_ft: Counter[str] = Counter()
+
+    paired = 0
+    for ft_rec in ft_records:
+        tid = ft_rec.get("triple_id", "")
+        if not tid or tid not in base_by_id:
+            continue
+        base_rec = base_by_id[tid]
+        paired += 1
+
+        b_ok = base_rec.get("outcome") == "falsified"
+        f_ok = ft_rec.get("outcome") == "falsified"
+
+        if not b_ok and f_ok:
+            newly_caught_ids.append(tid)
+        elif b_ok and not f_ok:
+            regression_ids.append(tid)
+        elif b_ok and f_ok:
+            retained += 1
+        else:
+            still_missed += 1
+
+        op = (ft_rec.get("mutation_type") or base_rec.get("mutation_type") or "unknown").split("@", 1)[0]
+        op_tot[op] += 1
+        if b_ok:
+            op_base[op] += 1
+        if f_ok:
+            op_ft[op] += 1
+
+    per_op: Dict[str, Dict[str, Any]] = {}
+    for op, tot in op_tot.most_common():
+        b_fr = round(op_base[op] / tot, 4) if tot else 0.0
+        f_fr = round(op_ft[op] / tot, 4) if tot else 0.0
+        per_op[op] = {
+            "total": tot,
+            "baseline_caught": op_base[op],
+            "finetuned_caught": op_ft[op],
+            "baseline_fr": b_fr,
+            "finetuned_fr": f_fr,
+            "lift": round(f_fr - b_fr, 4),
+        }
+
+    return {
+        "paired_rows": paired,
+        "bugs_newly_caught": len(newly_caught_ids),
+        "regressions": len(regression_ids),
+        "retained_catches": retained,
+        "still_missed": still_missed,
+        "newly_caught_sample_ids": newly_caught_ids[:20],
+        "regression_sample_ids": regression_ids[:20],
+        "per_operator_falsification_rate": per_op,
+    }
 
 
 def _generate_with_adapter(
@@ -49,20 +197,29 @@ def _generate_with_adapter(
     if not torch.cuda.is_available():
         raise RuntimeError(
             "No CUDA GPU detected. Per AGENTS.md, never run 7B inference locally. "
-            "Run on Google Colab T4 or pass --dry-run."
+            "Run on Google Colab GPU or pass --dry-run."
         )
 
+    torch.cuda.empty_cache()
+    compute_dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
     bnb = BitsAndBytesConfig(
         load_in_4bit=True,
         bnb_4bit_quant_type="nf4",
         bnb_4bit_use_double_quant=True,
-        bnb_4bit_compute_dtype=torch.float16,
+        bnb_4bit_compute_dtype=compute_dtype,
     )
-    tokenizer = AutoTokenizer.from_pretrained(adapter_dir)
+    tok_src = adapter_dir if (Path(adapter_dir) / "tokenizer_config.json").exists() else model_id
+    tokenizer = AutoTokenizer.from_pretrained(tok_src)
     tokenizer.padding_side = "left"
     if tokenizer.pad_token_id is None:
         tokenizer.pad_token_id = tokenizer.eos_token_id
-    base_model = AutoModelForCausalLM.from_pretrained(model_id, quantization_config=bnb, device_map="auto")
+
+    base_model = AutoModelForCausalLM.from_pretrained(
+        model_id,
+        quantization_config=bnb,
+        torch_dtype=compute_dtype,
+        device_map={"": 0},
+    )
     model = PeftModel.from_pretrained(base_model, adapter_dir)
     model.eval()
 
@@ -104,44 +261,92 @@ def main() -> None:
     ensure_dirs()
 
     baseline = read_json(Path(args.baseline_metrics)) if Path(args.baseline_metrics).exists() else {}
-    val_rows = load_jsonl(Path(args.val))
-    effective_cap = args.max_samples
-    if (
-        effective_cap == 0
-        and not args.dry_run
-        and baseline.get("mode") == "colab_gpu_zero_shot"
-        and int(baseline.get("total_eval", 0)) > 0
-    ):
-        effective_cap = int(baseline["total_eval"])
-        print(f"Aligning eval slice with baseline total_eval={effective_cap} rows.")
-    if effective_cap and effective_cap > 0:
-        val_rows = val_rows[:effective_cap]
+    raw_val_rows = load_jsonl(Path(args.val))
+
+    explicit_base_preds = bool(args.baseline_predictions)
+    base_preds_path = Path(args.baseline_predictions) if explicit_base_preds else DEFAULT_BASELINE_PREDS
+
+    val_rows, base_records, aligned_by_id = align_val_rows_to_baseline(
+        val_rows=raw_val_rows,
+        baseline_metrics=baseline,
+        baseline_preds_path=base_preds_path if base_preds_path.exists() else None,
+        explicit_baseline_preds=explicit_base_preds,
+        max_samples=args.max_samples,
+        dry_run=args.dry_run,
+    )
+
+    valid_ids = {r.get("triple_id", "") for r in val_rows if r.get("triple_id", "")}
+    cached_by_id: Dict[str, Dict[str, Any]] = {}
+    if args.resume_from:
+        cached_by_id = _load_resume_cache(Path(args.resume_from), valid_ids=valid_ids)
+
+    pending_rows = [r for r in val_rows if r.get("triple_id", "") not in cached_by_id]
+    if cached_by_id:
+        print(
+            f"Resume ({args.resume_from}): reusing {len(cached_by_id)} cached rows, "
+            f"evaluating {len(pending_rows)} remaining rows..."
+        )
+
     if args.dry_run:
-        preds = [r["minimal_counter_example"] for r in val_rows]
+        pending_preds = [r["minimal_counter_example"] for r in pending_rows]
         mode = "dry_run_mock"
     else:
-        preds = _generate_with_adapter(
-            val_rows,
+        pending_preds = _generate_with_adapter(
+            pending_rows,
             args.model_id,
             args.adapter_dir,
             batch_size=args.batch_size,
         )
         mode = "colab_gpu_qlora_eval"
 
-    ft_metrics = baseline_mod.evaluate_predictions(val_rows, preds)
+    _, new_records = baseline_mod.evaluate_predictions_detailed(pending_rows, pending_preds)
+    new_by_id = {r["triple_id"]: r for r in new_records if r.get("triple_id")}
+
+    pred_records: List[Dict[str, Any]] = []
+    new_iter = iter(new_records)
+    for row in val_rows:
+        tid = row.get("triple_id", "")
+        if tid and tid in cached_by_id:
+            pred_records.append(cached_by_id[tid])
+        elif tid and tid in new_by_id:
+            pred_records.append(new_by_id[tid])
+        else:
+            pred_records.append(next(new_iter))
+
+    assert len(pred_records) == len(val_rows), "Row count mismatch after fine-tuned resume merge!"
+    if len(valid_ids) == len(val_rows):
+        merged_ids = {r["triple_id"] for r in pred_records}
+        assert len(merged_ids) == len(val_rows), "Duplicate triple_id detected after fine-tuned resume merge!"
+
+    ft_metrics = baseline_mod._summarize_records(pred_records)
     ft_metrics["mode"] = mode
 
-    base_fr = float(baseline.get("falsification_rate", 0.0))
+    if aligned_by_id and base_records:
+        effective_baseline = baseline_mod._summarize_records(base_records)
+        effective_baseline["mode"] = baseline.get("mode", mode)
+        effective_baseline["model_id"] = baseline.get("model_id", args.model_id)
+    else:
+        effective_baseline = baseline
+
+    base_fr = float(effective_baseline.get("falsification_rate", 0.0))
     ft_fr = float(ft_metrics["falsification_rate"])
 
-    payload = {
+    payload: Dict[str, Any] = {
         "mode": mode,
-        "baseline": baseline,
+        "aligned_to_baseline_ids": aligned_by_id,
+        "baseline": effective_baseline,
         "fine_tuned": ft_metrics,
         "falsification_lift": round(ft_fr - base_fr, 4),
     }
+    if base_records:
+        payload["head_to_head"] = compute_head_to_head(base_records, pred_records)
+
     write_json(Path(args.out), payload)
-    print(f"Eval ({mode}): Fine-Tuned FR={ft_fr:.2%} vs Baseline FR={base_fr:.2%} (lift={payload['falsification_lift']:+.2%})")
+    write_jsonl(Path(args.predictions_out), pred_records)
+    print(
+        f"Eval ({mode}): Fine-Tuned FR={ft_fr:.2%} vs Baseline FR={base_fr:.2%} "
+        f"(lift={payload['falsification_lift']:+.2%}, rows={ft_metrics['total_eval']})"
+    )
 
 
 if __name__ == "__main__":

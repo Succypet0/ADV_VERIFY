@@ -15,8 +15,9 @@ transformers>=4.40.0
 accelerate>=0.29.0
 peft>=0.10.0
 trl>=0.8.0
-bitsandbytes>=0.43.0
+bitsandbytes>=0.43.3
 datasets>=2.18.0
+matplotlib>=3.8.0
 
 # Deterministic Logic & Verification
 z3-solver>=4.13.0

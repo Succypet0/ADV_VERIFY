@@ -44,7 +44,7 @@ class SFTRecord(BaseModel):
 
 
 class QLoRAConfigSpec(BaseModel):
-    """Colab Free T4 (16 GB VRAM) 4-bit QLoRA hyperparameters."""
+    """Colab GPU (L4 / A100 / T4) 4-bit QLoRA hyperparameters."""
 
     base_model_id: str = BASE_MODEL_ID
     lora_r: int = 16
@@ -60,6 +60,11 @@ class QLoRAConfigSpec(BaseModel):
     num_train_epochs: int = 2
     warmup_ratio: float = 0.05
     save_steps: int = 100
+    eval_steps: int = 200
+    eval_samples: int = 256
+    per_device_eval_batch_size: int = 2
+    optim: str = "paged_adamw_8bit"
+    auto_hardware: bool = True
     logging_steps: int = 20
     fp16: bool = True
     seed: int = RANDOM_STATE
