@@ -28,11 +28,20 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--out", default=str(OUTPUT_DIR / "skeptic_eval_results.json"))
     parser.add_argument("--model-id", default=BASE_MODEL_ID)
     parser.add_argument("--max-samples", type=int, default=0, help="Cap eval rows on GPU (0 = all).")
+    parser.add_argument("--batch-size", type=int, default=8, help="GPU decoding batch size.")
     parser.add_argument("--dry-run", action="store_true", help="Run SandboxRunner on sample predictions.")
     return parser.parse_args()
 
 
-def _generate_with_adapter(rows: List[Dict[str, Any]], model_id: str, adapter_dir: str) -> List[str]:
+def _generate_with_adapter(
+    rows: List[Dict[str, Any]],
+    model_id: str,
+    adapter_dir: str,
+    batch_size: int = 8,
+) -> List[str]:
+    if not rows:
+        return []
+
     import torch
     from peft import PeftModel
     from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig
@@ -50,25 +59,43 @@ def _generate_with_adapter(rows: List[Dict[str, Any]], model_id: str, adapter_di
         bnb_4bit_compute_dtype=torch.float16,
     )
     tokenizer = AutoTokenizer.from_pretrained(adapter_dir)
+    tokenizer.padding_side = "left"
+    if tokenizer.pad_token_id is None:
+        tokenizer.pad_token_id = tokenizer.eos_token_id
     base_model = AutoModelForCausalLM.from_pretrained(model_id, quantization_config=bnb, device_map="auto")
     model = PeftModel.from_pretrained(base_model, adapter_dir)
     model.eval()
 
+    step = max(1, batch_size)
+    batches = [rows[i : i + step] for i in range(0, len(rows), step)]
     try:
         from tqdm.auto import tqdm
-        iterator = tqdm(rows, desc="Fine-tuned Skeptic eval")
+        iterator = tqdm(batches, desc=f"Fine-tuned Skeptic eval (bs={step})")
     except ImportError:
-        iterator = rows
+        iterator = batches
 
     preds: List[str] = []
-    for row in iterator:
-        prompt_msgs = [m for m in row["messages"] if m["role"] != "assistant"]
-        text = tokenizer.apply_chat_template(prompt_msgs, tokenize=False, add_generation_prompt=True)
-        inputs = tokenizer(text, return_tensors="pt").to(model.device)
+    for batch in iterator:
+        texts = [
+            tokenizer.apply_chat_template(
+                [m for m in r["messages"] if m["role"] != "assistant"],
+                tokenize=False,
+                add_generation_prompt=True,
+            )
+            for r in batch
+        ]
+        inputs = tokenizer(texts, return_tensors="pt", padding=True).to(model.device)
+        prompt_len = inputs["input_ids"].shape[1]
         with torch.no_grad():
-            out = model.generate(**inputs, max_new_tokens=192, do_sample=False)
-        gen = tokenizer.decode(out[0][inputs["input_ids"].shape[1]:], skip_special_tokens=True).strip()
-        preds.append(gen)
+            out = model.generate(
+                **inputs,
+                max_new_tokens=192,
+                do_sample=False,
+                pad_token_id=tokenizer.pad_token_id,
+            )
+        for seq in out:
+            gen = tokenizer.decode(seq[prompt_len:], skip_special_tokens=True).strip()
+            preds.append(gen)
     return preds
 
 
@@ -83,7 +110,12 @@ def main() -> None:
         preds = [r["minimal_counter_example"] for r in val_rows]
         mode = "dry_run_mock"
     else:
-        preds = _generate_with_adapter(val_rows, args.model_id, args.adapter_dir)
+        preds = _generate_with_adapter(
+            val_rows,
+            args.model_id,
+            args.adapter_dir,
+            batch_size=args.batch_size,
+        )
         mode = "colab_gpu_qlora_eval"
 
     ft_metrics = baseline_mod.evaluate_predictions(val_rows, preds)
