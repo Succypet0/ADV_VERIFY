@@ -16,6 +16,7 @@ outputs/checkpoints/
 *.gguf
 
 # Generated training logs & PDFs (keep outputs/*.json receipts and outputs/training_report.md)
+outputs/*.jsonl
 outputs/*.pdf
 outputs/logs/
 wandb/
