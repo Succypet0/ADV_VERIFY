@@ -269,29 +269,40 @@ def _generate_with_adapter(
     except ImportError:
         iterator = batches
 
-    preds: List[str] = []
-    for batch in iterator:
+    def _generate_batch_safe(sub_batch: List[Dict[str, Any]]) -> List[str]:
         texts = [
             tokenizer.apply_chat_template(
                 [m for m in r["messages"] if m["role"] != "assistant"],
                 tokenize=False,
                 add_generation_prompt=True,
             )
-            for r in batch
+            for r in sub_batch
         ]
-        inputs = tokenizer(texts, return_tensors="pt", padding=True).to(model.device)
-        prompt_len = inputs["input_ids"].shape[1]
-        with torch.no_grad():
-            out = model.generate(
-                **inputs,
-                max_new_tokens=192,
-                do_sample=False,
-                pad_token_id=tokenizer.pad_token_id,
-            )
-        batch_preds = [
-            tokenizer.decode(seq[prompt_len:], skip_special_tokens=True).strip()
-            for seq in out
-        ]
+        try:
+            inputs = tokenizer(texts, return_tensors="pt", padding=True).to(model.device)
+            prompt_len = inputs["input_ids"].shape[1]
+            with torch.no_grad():
+                out = model.generate(
+                    **inputs,
+                    max_new_tokens=192,
+                    do_sample=False,
+                    pad_token_id=tokenizer.pad_token_id,
+                )
+            return [
+                tokenizer.decode(seq[prompt_len:], skip_special_tokens=True).strip()
+                for seq in out
+            ]
+        except torch.cuda.OutOfMemoryError:
+            torch.cuda.empty_cache()
+            if len(sub_batch) == 1:
+                raise
+            mid = len(sub_batch) // 2
+            print(f"  [OOM Recovery] Splitting batch of {len(sub_batch)} -> {mid} + {len(sub_batch) - mid}")
+            return _generate_batch_safe(sub_batch[:mid]) + _generate_batch_safe(sub_batch[mid:])
+
+    preds: List[str] = []
+    for batch in iterator:
+        batch_preds = _generate_batch_safe(batch)
         preds.extend(batch_preds)
         if on_batch_done is not None:
             on_batch_done(batch, batch_preds)
