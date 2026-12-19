@@ -1,14 +1,8 @@
 {
-  "input_path": "data/raw/triples_sft.jsonl",
-  "raw_rows": 10000,
-  "valid_rows": 10000,
-  "dropped_syntax": 0,
   "dropped_decontam": 0,
-  "train_rows": 7974,
-  "val_rows": 2026,
-  "train_groups": 1487,
-  "val_groups": 372,
+  "dropped_syntax": 0,
   "group_overlap": 0,
+  "input_path": "/content/drive/MyDrive/ADV-VERIFY_outputs/data/falsification_10k/triples_sft.jsonl",
   "mutation_distribution": {
     "add_to_sub": 679,
     "add_to_sub@1": 342,
@@ -50,5 +44,11 @@
     "sub_to_add": 590,
     "sub_to_add@1": 301,
     "sub_to_add@2": 164
-  }
+  },
+  "raw_rows": 10000,
+  "train_groups": 1487,
+  "train_rows": 7974,
+  "val_groups": 372,
+  "val_rows": 2026,
+  "valid_rows": 10000
 }
