@@ -113,7 +113,7 @@ def _execute_safe_z3_test(flawed_solution: str, test_code: str, timeout_seconds:
             timeout=timeout_seconds,
         )
         if proc.returncode == 0:
-            return SandboxResult(passed=True, stdout=proc.stdout, stderr=proc.stderr, exit_code=0, error_type=None)
+            return SandboxResult(passed=True, stdout=proc.stdout, stderr=proc.stderr, exit_code=0, error_type="")
         stderr = (proc.stderr or "").strip()
         last_line = stderr.splitlines()[-1] if stderr else ""
         if "AssertionError" in last_line or "AssertionError" in stderr:
