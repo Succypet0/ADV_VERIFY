@@ -1,6 +1,6 @@
 """Asymmetric Zero-Sum Adversarial Verification Orchestrator."""
 
-from typing import List, Optional
+from typing import Any, Callable, List, Optional
 
 from adv_core.agents import LLMClient
 from adv_core.models import (
@@ -9,8 +9,10 @@ from adv_core.models import (
     ProblemSpec,
     RoundTrace,
     VerificationCertificate,
+    Z3Result,
 )
 from adv_core.sandbox import SandboxRunner, extract_python_code
+from adv_core.z3_verifier import Z3Verifier
 
 
 PROPOSER_SYSTEM_PROMPT = (
@@ -49,6 +51,7 @@ class AdvVerifyOrchestrator:
         max_memory_mb: int = 256,
         cost_per_1k_tokens_usd: float = 0.002,
         max_budget_usd: float = 9.50,
+        enable_z3: bool = False,
     ) -> None:
         self.proposer = proposer
         self.skeptic = skeptic
@@ -58,6 +61,7 @@ class AdvVerifyOrchestrator:
         self.max_memory_mb = max_memory_mb
         self.cost_per_1k_tokens_usd = cost_per_1k_tokens_usd
         self.max_budget_usd = max_budget_usd
+        self.enable_z3 = enable_z3
         self.cumulative_cost_usd = 0.0
 
     def _track_cost(self, tokens: int) -> float:
@@ -69,7 +73,11 @@ class AdvVerifyOrchestrator:
             )
         return delta
 
-    async def verify(self, problem: ProblemSpec) -> VerificationCertificate:
+    async def verify(
+        self,
+        problem: ProblemSpec,
+        z3_constraint_builder: Optional[Callable[[str, Any], None]] = None,
+    ) -> VerificationCertificate:
         """Run the zero-sum adversarial verification loop on a single problem."""
         traces: List[RoundTrace] = []
         total_tokens = 0
@@ -153,6 +161,26 @@ class AdvVerifyOrchestrator:
                     feedback = f"Reference test failed:\n{ref_res.stderr}"
                     traces[-1].falsified = True
                     continue
+
+            # Tier 3 Z3 SMT Formal Verification (when enabled or constraint builder supplied)
+            if self.enable_z3 or z3_constraint_builder is not None:
+                profile = Z3Verifier.detect_ast_profile(extracted_code)
+                if z3_constraint_builder is not None:
+                    z3_res = Z3Verifier.check_constraints(
+                        lambda solver: z3_constraint_builder(extracted_code, solver),
+                        profile=profile,
+                        timeout_ms=int(self.timeout_seconds * 1000),
+                    )
+                    traces[-1].z3_result = z3_res
+                    if z3_res.status == "sat":
+                        feedback = (
+                            f"Z3 Formal Counter-Example ({z3_res.tactic_used}): "
+                            f"{z3_res.counter_example}"
+                        )
+                        traces[-1].falsified = True
+                        continue
+                else:
+                    traces[-1].z3_result = Z3Result(status="skipped", tactic_used=profile)
 
             arbiter_notes = f"Verified in {round_num} round(s); survived adversarial falsification."
             if self.arbiter is not None:
