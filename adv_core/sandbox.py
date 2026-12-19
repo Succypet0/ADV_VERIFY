@@ -78,7 +78,7 @@ class SandboxRunner:
         """Inspect Python AST for disallowed imports, builtins, or dunder escapes."""
         try:
             tree = ast.parse(code)
-        except SyntaxError as exc:
+        except (SyntaxError, ValueError, RecursionError, MemoryError) as exc:
             return False, f"SyntaxError: {exc}"
 
         for node in ast.walk(tree):
@@ -147,6 +147,8 @@ class SandboxRunner:
                 [sys.executable, tmp_path],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=timeout_seconds,
             )
             elapsed_ms = (time.perf_counter() - start_time) * 1000.0

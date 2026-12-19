@@ -72,7 +72,7 @@ def _is_safe_z3_contract_test(code: str) -> bool:
         return False
     try:
         tree = ast.parse(code)
-    except SyntaxError:
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
         return False
 
     uses_z3 = False
@@ -110,11 +110,15 @@ def _execute_safe_z3_test(flawed_solution: str, test_code: str, timeout_seconds:
             [sys.executable, str(tmp_path)],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=timeout_seconds,
         )
+        out_str = proc.stdout or ""
+        err_str = proc.stderr or ""
         if proc.returncode == 0:
-            return SandboxResult(passed=True, stdout=proc.stdout, stderr=proc.stderr, exit_code=0, error_type="")
-        stderr = (proc.stderr or "").strip()
+            return SandboxResult(passed=True, stdout=out_str, stderr=err_str, exit_code=0, error_type="")
+        stderr = err_str.strip()
         last_line = stderr.splitlines()[-1] if stderr else ""
         if "AssertionError" in last_line or "AssertionError" in stderr:
             err_type = "RuntimeOrAssertionError"
@@ -126,7 +130,7 @@ def _execute_safe_z3_test(flawed_solution: str, test_code: str, timeout_seconds:
             err_type = "SyntaxError"
         else:
             err_type = "RuntimeOrAssertionError"
-        return SandboxResult(passed=False, stdout=proc.stdout, stderr=proc.stderr, exit_code=proc.returncode, error_type=err_type)
+        return SandboxResult(passed=False, stdout=out_str, stderr=err_str, exit_code=int(proc.returncode), error_type=err_type)
     except subprocess.TimeoutExpired:
         return SandboxResult(
             passed=False,
@@ -134,10 +138,14 @@ def _execute_safe_z3_test(flawed_solution: str, test_code: str, timeout_seconds:
             stderr=f"TimeoutExpired after {timeout_seconds}s",
             exit_code=-1,
             error_type="TimeoutExpired",
+            timed_out=True,
         )
     finally:
-        if tmp_path.exists():
-            tmp_path.unlink()
+        try:
+            if tmp_path.exists():
+                tmp_path.unlink()
+        except OSError:
+            pass
 
 
 def evaluate_single_prediction(row: Dict[str, Any], pred: str) -> Dict[str, Any]:
@@ -166,9 +174,14 @@ def evaluate_single_prediction(row: Dict[str, Any], pred: str) -> Dict[str, Any]
                 outcome = "missed"
                 error_type = ""
                 error_message = ""
-        except SyntaxError as exc:
+        except (SyntaxError, ValueError, RecursionError, MemoryError) as exc:
+            outcome = "syntax_error"
             error_type = "SyntaxError"
-            error_message = str(exc)
+            error_message = str(exc)[:240]
+        except Exception as exc:
+            outcome = "harness_error"
+            error_type = type(exc).__name__
+            error_message = str(exc)[:240]
 
     return {
         "triple_id": row.get("triple_id", ""),
@@ -209,6 +222,18 @@ def evaluate_predictions(rows: List[Dict[str, Any]], preds: List[str]) -> Dict[s
     return metrics
 
 
+def _model_dtype_kwarg(compute_dtype: Any) -> Dict[str, Any]:
+    """Use dtype= on transformers>=4.56 to avoid torch_dtype deprecation notice."""
+    try:
+        import transformers
+        parts = [int(x) for x in transformers.__version__.split(".")[:2] if x.isdigit()]
+        if tuple(parts) >= (4, 56):
+            return {"dtype": compute_dtype}
+    except Exception:
+        pass
+    return {"torch_dtype": compute_dtype}
+
+
 def _generate_with_gpu(
     rows: List[Dict[str, Any]],
     model_id: str,
@@ -244,8 +269,8 @@ def _generate_with_gpu(
     model = AutoModelForCausalLM.from_pretrained(
         model_id,
         quantization_config=bnb,
-        torch_dtype=compute_dtype,
         device_map={"": 0},
+        **_model_dtype_kwarg(compute_dtype),
     )
     model.eval()
 
@@ -357,9 +382,12 @@ def main() -> None:
         if ckpt_path is not None:
             buffered_records.extend(recs)
             if len(buffered_records) >= flush_every:
-                _append_and_flush_records(ckpt_path, ckpt_state, buffered_records)
-                print(f"  [Checkpoint] Flushed {len(ckpt_state)}/{len(val_rows)} rows to {ckpt_path}")
-                buffered_records.clear()
+                try:
+                    _append_and_flush_records(ckpt_path, ckpt_state, buffered_records)
+                    print(f"  [Checkpoint] Flushed {len(ckpt_state)}/{len(val_rows)} rows to {ckpt_path}")
+                    buffered_records.clear()
+                except OSError as exc:
+                    print(f"  [Checkpoint Warning] Transient Drive flush skipped (will retry next batch): {exc}")
 
     if args.dry_run:
         pending_preds = [_mock_zero_shot_prediction(r, idx) for idx, r in pending_pairs]

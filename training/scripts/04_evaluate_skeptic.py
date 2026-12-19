@@ -255,8 +255,8 @@ def _generate_with_adapter(
     base_model = AutoModelForCausalLM.from_pretrained(
         model_id,
         quantization_config=bnb,
-        torch_dtype=compute_dtype,
         device_map={"": 0},
+        **baseline_mod._model_dtype_kwarg(compute_dtype),
     )
     model = PeftModel.from_pretrained(base_model, adapter_dir)
     model.eval()
@@ -353,9 +353,12 @@ def main() -> None:
         if ckpt_path is not None:
             buffered_records.extend(recs)
             if len(buffered_records) >= flush_every:
-                _append_and_flush_records(ckpt_path, ckpt_state, buffered_records)
-                print(f"  [Checkpoint] Flushed {len(ckpt_state)}/{len(val_rows)} rows to {ckpt_path}")
-                buffered_records.clear()
+                try:
+                    _append_and_flush_records(ckpt_path, ckpt_state, buffered_records)
+                    print(f"  [Checkpoint] Flushed {len(ckpt_state)}/{len(val_rows)} rows to {ckpt_path}")
+                    buffered_records.clear()
+                except OSError as exc:
+                    print(f"  [Checkpoint Warning] Transient Drive flush skipped (will retry next batch): {exc}")
 
     if args.dry_run:
         pending_preds = [r["minimal_counter_example"] for r in pending_rows]
